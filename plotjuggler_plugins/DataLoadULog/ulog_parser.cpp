@@ -5,9 +5,35 @@
 #include <iosfwd>
 #include <sstream>
 #include <iomanip>
+#include <cmath>
 #include <QDebug>
 
 using ios = std::ios;
+
+// Convert quaternion to Euler angles in degrees
+ULogParser::EulerAngles ULogParser::quaternionToEuler(double w, double x, double y, double z)
+{
+  EulerAngles euler;
+  
+  // Roll (x-axis rotation)
+  double sinr_cosp = 2 * (w * x + y * z);
+  double cosr_cosp = 1 - 2 * (x * x + y * y);
+  euler.roll = std::atan2(sinr_cosp, cosr_cosp) * 180.0 / M_PI;
+
+  // Pitch (y-axis rotation)
+  double sinp = 2 * (w * y - z * x);
+  if (std::abs(sinp) >= 1)
+    euler.pitch = std::copysign(M_PI / 2, sinp) * 180.0 / M_PI; // use 90 degrees if out of range
+  else
+    euler.pitch = std::asin(sinp) * 180.0 / M_PI;
+
+  // Yaw (z-axis rotation)
+  double siny_cosp = 2 * (w * z + x * y);
+  double cosy_cosp = 1 - 2 * (y * y + z * z);
+  euler.yaw = std::atan2(siny_cosp, cosy_cosp) * 180.0 / M_PI;
+
+  return euler;
+}
 
 ULogParser::ULogParser(DataStream& datastream) : _file_start_time(0)
 {
@@ -123,6 +149,12 @@ ULogParser::ULogParser(DataStream& datastream) : _file_start_time(0)
         break;
     }
   }
+  
+  // Convert all quaternions to Euler angles after parsing is complete
+  for (auto& timeseries_pair : _timeseries)
+  {
+    convertQuaternionsToEuler(timeseries_pair.second);
+  }
 }
 
 void ULogParser::parseDataMessage(const ULogParser::Subscription& sub, char* message)
@@ -155,6 +187,8 @@ void ULogParser::parseDataMessage(const ULogParser::Subscription& sub, char* mes
 
   size_t index = 0;
   parseSimpleDataMessage(timeseries, sub.format, message, &index);
+  
+  // Note: Quaternion conversion moved to end of parsing for performance
 }
 
 char* ULogParser::parseSimpleDataMessage(Timeseries& timeseries, const Format* format,
@@ -764,6 +798,9 @@ ULogParser::Timeseries ULogParser::createTimeseries(const ULogParser::Format* fo
 
   appendVector = [&appendVector, this, &timeseries](const Format& format,
                                                     const std::string& prefix) {
+    // Track quaternion components for Euler conversion
+    std::map<std::string, std::vector<std::string>> quaternion_groups;
+    
     for (const auto& field : format.fields)
     {
       // skip padding messages
@@ -773,6 +810,32 @@ ULogParser::Timeseries ULogParser::createTimeseries(const ULogParser::Format* fo
       }
 
       std::string new_prefix = prefix + "/" + field.field_name;
+      
+      // Check for quaternion patterns: q.00, q.01, q.02, q.03 or delta_q_reset.00, .01, .02, .03 or q_d.00, .01, .02, .03
+      std::string field_name = field.field_name;
+      std::string quat_base = "";
+      
+      if (field_name == "q" && field.array_size == 4)
+      {
+        quat_base = new_prefix;
+      }
+      else if (field_name == "delta_q_reset" && field.array_size == 4)
+      {
+        quat_base = new_prefix;  
+      }
+      else if (field_name == "q_d" && field.array_size == 4)
+      {
+        quat_base = new_prefix;  
+      }
+      else if ((field_name.find("q.") == 0 || field_name.find("delta_q_reset.") == 0 || field_name.find("q_d.") == 0) && field.array_size == 1)
+      {
+        size_t dot_pos = field_name.find('.');
+        if (dot_pos != std::string::npos)
+        {
+          quat_base = prefix + "/" + field_name.substr(0, dot_pos);
+        }
+      }
+      
       for (int i = 0; i < field.array_size; i++)
       {
         std::string array_suffix = "";
@@ -785,11 +848,29 @@ ULogParser::Timeseries ULogParser::createTimeseries(const ULogParser::Format* fo
         if (field.type != OTHER)
         {
           timeseries.data.push_back({ new_prefix + array_suffix, std::vector<double>() });
+          
+          // Track quaternion components
+          if (!quat_base.empty())
+          {
+            quaternion_groups[quat_base].push_back(new_prefix + array_suffix);
+          }
         }
         else
         {
           appendVector(this->_formats.at(field.other_type_ID), new_prefix + array_suffix);
         }
+      }
+    }
+    
+    // Add Euler angle series for detected quaternion groups
+    for (const auto& quat_group : quaternion_groups)
+    {
+      if (quat_group.second.size() == 4)
+      {
+        std::string euler_base = quat_group.first + "_euler";
+        timeseries.data.push_back({ euler_base + "/roll", std::vector<double>() });
+        timeseries.data.push_back({ euler_base + "/pitch", std::vector<double>() });
+        timeseries.data.push_back({ euler_base + "/yaw", std::vector<double>() });
       }
     }
   };
@@ -829,4 +910,106 @@ bool ULogParser::Parameter::readFromBuffer(const char* message)
     throw std::runtime_error("unknown parameter type");
   }
   return true;
+}
+
+void ULogParser::convertQuaternionsToEuler(Timeseries& timeseries)
+{
+  // Map to store quaternion component indices by base name
+  std::map<std::string, std::vector<size_t>> quaternion_indices;
+  
+  // Identify quaternion components
+  for (size_t i = 0; i < timeseries.data.size(); i++)
+  {
+    const std::string& name = timeseries.data[i].first;
+    
+    // Check for q.00, q.01, q.02, q.03 pattern
+    if (name.find("/q.") != std::string::npos)
+    {
+      size_t q_pos = name.find("/q.");
+      std::string base = name.substr(0, q_pos + 2); // includes "/q"
+      std::string suffix = name.substr(q_pos + 3);
+      
+      if (suffix == "00" || suffix == "01" || suffix == "02" || suffix == "03")
+      {
+        quaternion_indices[base].push_back(i);
+      }
+    }
+    // Check for delta_q_reset.00, .01, .02, .03 pattern
+    else if (name.find("/delta_q_reset.") != std::string::npos)
+    {
+      size_t q_pos = name.find("/delta_q_reset.");
+      std::string base = name.substr(0, q_pos + 14); // includes "/delta_q_reset" without the dot
+      std::string suffix = name.substr(q_pos + 15); // after "/delta_q_reset."
+      
+      if (suffix == "00" || suffix == "01" || suffix == "02" || suffix == "03")
+      {
+        quaternion_indices[base].push_back(i);
+      }
+    }
+    // Check for q_d.00, .01, .02, .03 pattern
+    else if (name.find("/q_d.") != std::string::npos)
+    {
+      size_t q_pos = name.find("/q_d.");
+      std::string base = name.substr(0, q_pos + 4); // includes "/q_d"
+      std::string suffix = name.substr(q_pos + 5);
+      
+      if (suffix == "00" || suffix == "01" || suffix == "02" || suffix == "03")
+      {
+        quaternion_indices[base].push_back(i);
+      }
+    }
+  }
+  
+  // Convert each complete quaternion group to Euler angles
+  for (const auto& quat_group : quaternion_indices)
+  {
+    if (quat_group.second.size() == 4)
+    {
+      // Sort indices to ensure consistent ordering (w, x, y, z)
+      std::vector<size_t> indices = quat_group.second;
+      std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        return timeseries.data[a].first < timeseries.data[b].first;
+      });
+      
+      // Find or create Euler angle series
+      std::string euler_base = quat_group.first + "_euler";
+      size_t roll_idx = SIZE_MAX, pitch_idx = SIZE_MAX, yaw_idx = SIZE_MAX;
+      
+      for (size_t i = 0; i < timeseries.data.size(); i++)
+      {
+        if (timeseries.data[i].first == euler_base + "/roll")
+          roll_idx = i;
+        else if (timeseries.data[i].first == euler_base + "/pitch")
+          pitch_idx = i;
+        else if (timeseries.data[i].first == euler_base + "/yaw")
+          yaw_idx = i;
+      }
+      
+      // If Euler series don't exist, skip (should have been created in createTimeseries)
+      if (roll_idx == SIZE_MAX || pitch_idx == SIZE_MAX || yaw_idx == SIZE_MAX)
+        continue;
+      
+      // Get references to the data vectors
+      const auto& qw_data = timeseries.data[indices[0]].second; // w component (00)
+      const auto& qx_data = timeseries.data[indices[1]].second; // x component (01)
+      const auto& qy_data = timeseries.data[indices[2]].second; // y component (02)
+      const auto& qz_data = timeseries.data[indices[3]].second; // z component (03)
+      
+      auto& roll_data = timeseries.data[roll_idx].second;
+      auto& pitch_data = timeseries.data[pitch_idx].second;
+      auto& yaw_data = timeseries.data[yaw_idx].second;
+      
+      // Ensure all quaternion components have the same size
+      size_t min_size = std::min({qw_data.size(), qx_data.size(), qy_data.size(), qz_data.size()});
+      
+      // Convert each quaternion sample to Euler angles
+      for (size_t j = 0; j < min_size; j++)
+      {
+        EulerAngles euler = quaternionToEuler(qw_data[j], qx_data[j], qy_data[j], qz_data[j]);
+        roll_data.push_back(euler.roll);
+        pitch_data.push_back(euler.pitch);
+        yaw_data.push_back(euler.yaw);
+      }
+    }
+  }
 }

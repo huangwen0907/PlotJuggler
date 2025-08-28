@@ -7,6 +7,7 @@
 #include <string.h>
 #include <cstdint>
 #include <optional>
+#include <cmath>
 
 #include "string_view.hpp"
 
@@ -114,6 +115,14 @@ public:
     std::vector<std::pair<std::string, std::vector<double>>> data;
   };
 
+  // Utility structure for Euler angles
+  struct EulerAngles
+  {
+    double roll;   // rotation around x-axis
+    double pitch;  // rotation around y-axis  
+    double yaw;    // rotation around z-axis
+  };
+
 public:
   ULogParser(DataStream& datastream);
 
@@ -124,6 +133,9 @@ public:
   const std::map<std::string, std::string>& getInfo() const;
 
   const std::vector<MessageLog>& getLogs() const;
+
+  // Convert quaternion to Euler angles in degrees
+  static EulerAngles quaternionToEuler(double w, double x, double y, double z);
 
 private:
   bool readFileHeader(DataStream& datastream);
@@ -174,4 +186,7 @@ private:
 
   char* parseSimpleDataMessage(Timeseries& timeseries, const Format* format, char* message,
                                size_t* index);
+                               
+  // Convert quaternions to Euler angles for all quaternion groups in timeseries
+  void convertQuaternionsToEuler(Timeseries& timeseries);
 };
